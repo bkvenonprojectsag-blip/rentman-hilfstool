@@ -4146,7 +4146,13 @@ window.reiseIgnorieren = (refId, typ) => {
   renderSchichten(lastRenderedSchichtRows);
 };
 
-function reisePayload(ref, typ, start, end, notizen, kmAbr) {
+// strecke (optional) = { wohn, einsatz: { name, adresse } } → Start/Ziel werden bei der Fahrt gespeichert (für das Kartenbild im Spesen-Export)
+function reiseFahrtStrecke(typ, wohn, einsatzName, einsatzAdresse) {
+  if (!wohn || !einsatzAdresse) return {};
+  const w = { name: 'Wohnadresse', adresse: wohn }, e = { name: einsatzName || 'Einsatzort', adresse: einsatzAdresse };
+  return typ === 'anreise' ? { von: w, nach: e, mitAbzug: true } : { von: e, nach: w, mitAbzug: true };
+}
+function reisePayload(ref, typ, start, end, notizen, kmAbr, strecke) {
   return {
     user_id: currentUser.id,
     status: 'vorbereitet',
@@ -4159,7 +4165,7 @@ function reisePayload(ref, typ, start, end, notizen, kmAbr) {
     funktion: typ === 'anreise' ? 'Anreise' : 'Rückreise',
     projektleiter: ref.projektleiter || null,
     kilometer: kmAbr && kmAbr > 0 ? kmAbr : null,
-    fahrten: kmAbr && kmAbr > 0 ? [{ typ, bezeichnung: null, km: kmAbr, spesenId: null }] : null,
+    fahrten: kmAbr && kmAbr > 0 ? [{ typ, bezeichnung: null, km: kmAbr, spesenId: null, ...(strecke || {}) }] : null,
     notizen,
     bezahlte_verpflegung: false,
     kein_nachtzuschlag: false,
@@ -4394,7 +4400,7 @@ async function reiseAnlegenKern(refId, typ, vm) {
   const notizen = vm === 'oev'
     ? `${label} ${route} (ÖV, Zeit geschätzt ca. ${dauerMin} Min. – bitte mit Fahrplan prüfen)`
     : `${label} ${route} (${VERKEHRSMITTEL_LABEL[vm] || vm}, ca. ${dauerMin} Min. inkl. Verkehrsaufkommen ${Math.round(verk.prozent)} %, ${verk.label}). Berechnet mit: ${haupt.adresse} ⇄ ${info.adresse}${geocodeLabel[info.adresse] ? ' (gefunden: ' + geocodeLabel[info.adresse] + ')' : ''}`;
-  const payload = reisePayload(ref, typ, start, end, notizen, kmAbr);
+  const payload = reisePayload(ref, typ, start, end, notizen, kmAbr, reiseFahrtStrecke(typ, wohn, info.name, info.adresse));
   if (hasOrtAdresse) payload.ort_adresse = info.adresse;
   const { error } = await sb.from('schicht').insert(payload);
   if (error) throw error;
@@ -4837,7 +4843,7 @@ window.rpAnlegen = async (idx) => {
   if (end <= start) { showErrorToast('Diese Verbindung passt nicht zur Schichtzeit.'); return; }
   reiseLaeuft = true;
   try {
-    const payload = reisePayload({ standort_id: ref.standort_id, projekt_nummer: ref.projekt_nummer, projekt_name: ref.projekt_name, projektleiter: ref.projektleiter }, typ, start, end, notizen, kmAbr);
+    const payload = reisePayload({ standort_id: ref.standort_id, projekt_nummer: ref.projekt_nummer, projekt_name: ref.projekt_name, projektleiter: ref.projektleiter }, typ, start, end, notizen, kmAbr, reiseFahrtStrecke(typ, (currentProfile && currentProfile.wohnadresse) || '', ref.standortName, (istAn ? rp.nach : rp.von).trim()));
     if (hasOrtAdresse) payload.ort_adresse = ref.adresse || null;
     const { error } = await sb.from('schicht').insert(payload);
     if (error) throw error;
@@ -7304,7 +7310,13 @@ async function dreheBildLinks(bytes) {
 
 // Gemeinsame Sortierung für Tabelle UND Belege: Datum, dann erkannte Beleg-Uhrzeit.
 function vergleicheSpesenChronologisch(a, b) {
-  return (a.datum + ' ' + (a.beleg_zeit || '00:00')).localeCompare(b.datum + ' ' + (b.beleg_zeit || '00:00'));
+  const c = (a.datum + ' ' + (a.beleg_zeit || '00:00')).localeCompare(b.datum + ' ' + (b.beleg_zeit || '00:00'));
+  if (c) return c;
+  // Gleicher Tag ohne Uhrzeit (z. B. Anreise und Rückreise): nach Start der zugehörigen Schicht, sonst nach Erfassung
+  const start = (x) => { const fz = findeFahrtZuSpesen(x.id); const z = (fz && fz.schicht && fz.schicht.start_zeit) || (x.schicht_id && (allSchichtRows.find(r => r.id === x.schicht_id) || {}).start_zeit) || ''; return z ? new Date(z).getTime() : 0; };
+  const d = start(a) - start(b);
+  if (d) return d;
+  return String(a.created_at || '').localeCompare(String(b.created_at || ''));
 }
 // Lädt ein Beleg-Foto aus dem Storage und ermittelt sein Seitenverhältnis. PDFs und
 // nicht ladbare Belege werden übersprungen (null).
@@ -7339,6 +7351,15 @@ function findeFahrtZuSpesen(spesenId) {
     if (f) return { fahrt: f, schicht: s };
   }
   return null;
+}
+// Ältere Reise-Fahrten (Anreise/Rückreise) wurden ohne Start/Ziel gespeichert: aus Wohnadresse und Einsatzort der Reise-Schicht ableiten
+function kartenStreckeErgaenzen(fahrt, schicht) {
+  if (fahrt.von && fahrt.nach) return;
+  if (fahrt.typ !== 'anreise' && fahrt.typ !== 'rueckreise') return;
+  const wohn = (currentProfile && currentProfile.wohnadresse) || '';
+  const info = einsatzortInfo(schicht);
+  if (!wohn || info.status !== 'aussen') return;
+  Object.assign(fahrt, reiseFahrtStrecke(fahrt.typ, wohn, info.name, info.adresse));
 }
 function ladeKachel(z, x, y) {
   return new Promise(resolve => {
@@ -7453,6 +7474,7 @@ async function fuegeBelegbilderEin(blob, sheet, rowsSorted) {
       }
     }
     const fz = findeFahrtZuSpesen(row.id);
+    if (fz) kartenStreckeErgaenzen(fz.fahrt, fz.schicht);
     if (fz && fz.fahrt.von && fz.fahrt.nach && fz.fahrt.von.adresse && fz.fahrt.nach.adresse) {
       try { geladen.push(await kartenBildErzeugen(row, fz.fahrt, fz.schicht)); karten++; }
       catch (e) { console.error('Kartenbild fehlgeschlagen:', e); kartenFehler++; }
