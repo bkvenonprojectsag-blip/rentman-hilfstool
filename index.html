@@ -2191,6 +2191,8 @@ function resolveKmAddress(selectId, customId) {
 
 const FAHRT_TITEL = { anreise: 'Anreise', zwischenfahrt: 'Zwischenfahrt', andere: 'Andere Fahrt', rueckreise: 'Rückreise' };
 const FAHRT_ORDER = ['anreise', 'zwischenfahrt', 'andere', 'rueckreise'];
+// Bezeichnung einer Fahrt für Spesen-Auftrag: eigene Bezeichnung, sonst der Titel (nie «null»)
+function fahrtBezeichnung(f) { return (f && f.bezeichnung) || (f && FAHRT_TITEL[f.typ]) || 'Fahrt'; }
 let currentFahrten = [];
 
 function kmVorbelegen() {
@@ -2281,7 +2283,7 @@ async function fahrtSpeichern(typ, bezeichnung, km, von, nach, mitAbzug) {
   if (von && nach) { neu.von = von; neu.nach = nach; neu.mitAbzug = !!mitAbzug; }
   if (alt.spesenId) {
     const projektNr = el('f-projekt-nr').value.trim();
-    const { error } = await sb.from('spesen_eintrag').update({ anzahl: km, auftrag: bezeichnung + (projektNr ? ' · ' + projektNr : '') }).eq('id', alt.spesenId);
+    const { error } = await sb.from('spesen_eintrag').update({ anzahl: km, auftrag: (bezeichnung || FAHRT_TITEL[typ] || 'Fahrt') + (projektNr ? ' · ' + projektNr : '') }).eq('id', alt.spesenId);
     if (error) { throw new Error('Spesenposition konnte nicht angepasst werden: ' + error.message); }
   }
   currentFahrten[editingFahrtIdx] = neu;
@@ -2542,7 +2544,7 @@ el('btn-fahrten-zu-spesen').onclick = async () => {
     user_id: currentUser.id,
     schicht_id: editingId || null,
     datum,
-    auftrag: f.bezeichnung + (projektNr ? ' · ' + projektNr : ''),
+    auftrag: fahrtBezeichnung(f) + (projektNr ? ' · ' + projektNr : ''),
     spesen_position_id: kmPos.id,
     anzahl: f.km,
     stueckpreis: kmAnsatz,
@@ -7545,12 +7547,24 @@ el('btn-export-excel').onclick = async () => {
 
       sheet.cell('A' + zeile).value(dateStr);
       sheet.cell('B' + zeile).value(r.anzahl);
-      const auftragText = (r.auftrag || r.freitext || '').trim();
+      let auftragText = (r.auftrag || r.freitext || '').trim();
+      // ältere Fahrten-Positionen wurden mit «null · Projektnummer» gespeichert: Titel der Fahrt einsetzen
+      if (/^null\b/i.test(auftragText)) {
+        const fz = findeFahrtZuSpesen(r.id);
+        auftragText = auftragText.replace(/^null\b\s*(·\s*)?/i, fz ? fahrtBezeichnung(fz.fahrt) + ' · ' : '').replace(/[\s·]+$/, '');
+      }
       sheet.cell('C' + zeile).value(auftragText.slice(0, 23));
       sheet.cell('D' + zeile).value(posName);
       sheet.cell('E' + zeile).value(r.stueckpreis);
       if (r.mwst) sheet.cell('I' + zeile).value(r.mwst);
     });
+
+    // Konto-Formel (Spalte G) in allen 15 Zeilen sicherstellen: in der Vorlage fehlt sie in den Zeilen 12 und 13.
+    // Die Vorlage selbst bleibt unverändert; ergänzt wird nur die fertige Abrechnung, im selben Wortlaut wie ab Zeile 14.
+    for (let z = 12; z <= 26; z++) {
+      const gc = sheet.cell('G' + z);
+      if (!gc.formula()) gc.formula(`IF(B${z}>0,(VLOOKUP(D${z},Vorgaben!A$3:B$21,2,FALSE))," ")`);
+    }
 
     let finalBlob = await workbook.outputAsync();
     let belegHinweis = '';
